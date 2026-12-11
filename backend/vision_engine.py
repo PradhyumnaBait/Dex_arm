@@ -1,0 +1,416 @@
+import base64
+import math
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from config_store import ConfigStore
+
+COLOR_BGR = {
+    "red": (68, 68, 239),
+    "blue": (246, 130, 59),
+    "yellow": (8, 179, 234),
+    "green": (94, 197, 34),
+}
+
+
+def pixel_to_arm(
+    cx: float,
+    cy: float,
+    w: int,
+    h: int,
+    cal: Dict[str, Any],
+) -> Tuple[float, float]:
+    H = cal.get("homography")
+    if cal.get("mode") == "homography" and isinstance(H, list) and len(H) == 3:
+        pt = np.array([[[float(cx), float(cy)]]], dtype=np.float64)
+        mapped = cv2.perspectiveTransform(pt, np.array(H, dtype=np.float64))[0][0]
+        return round(float(mapped[0]), 1), round(float(mapped[1]), 1)
+
+    vx, vy, _ = cal["view_pos"]
+    x_mult = float(cal["x_mult"])
+    y_mult = float(cal["y_mult"])
+    off = cal["gripper_offset"]
+    dx_off = float(off.get("dx", 0.0))
+    dy_off = float(off.get("dy", 0.0))
+    angle_rad = math.radians(float(off.get("angle_deg", 0.0)))
+
+    cam_dx = ((cx - w / 2.0) / max(w, 1)) * x_mult
+    cam_dy = -((cy - h / 2.0) / max(h, 1)) * y_mult
+
+    rot_dx = cam_dx * math.cos(angle_rad) - cam_dy * math.sin(angle_rad)
+    rot_dy = cam_dx * math.sin(angle_rad) + cam_dy * math.cos(angle_rad)
+
+    arm_x = vx + rot_dx + dx_off
+    arm_y = vy + rot_dy + dy_off
+    return round(arm_x, 1), round(arm_y, 1)
+
+
+def _generate_virtual_frame(w: int = 800, h: int = 600) -> np.ndarray:
+    """Generates a realistic workbench test frame with colored blocks for offline testing."""
+    frame = np.full((h, w, 3), (38, 42, 48), dtype=np.uint8)
+    # Subtle workbench grid
+    for gx in range(0, w, 50):
+        cv2.line(frame, (gx, 0), (gx, h), (48, 52, 60), 1)
+    for gy in range(0, h, 50):
+        cv2.line(frame, (0, gy), (w, gy), (48, 52, 60), 1)
+
+    t = time.time()
+    drift = int(math.sin(t * 0.6) * 4)
+
+    # Blue square block
+    pts_blue = np.array([
+        [240 + drift, 210],
+        [315 + drift, 225],
+        [300 + drift, 300],
+        [225 + drift, 285],
+    ], np.int32)
+    cv2.fillPoly(frame, [pts_blue], (210, 105, 25))
+
+    # Red square block
+    cv2.rectangle(frame, (470, 165 - drift), (545, 240 - drift), (35, 35, 215), -1)
+
+    # Yellow square block
+    cv2.rectangle(frame, (365 - drift, 385), (435 - drift, 455), (20, 200, 235), -1)
+
+    # Green circle coaster
+    cv2.circle(frame, (585, 415 + drift), 42, (50, 175, 45), -1)
+
+    cv2.putText(
+        frame,
+        "VIRTUAL CAMERA (SIM)",
+        (16, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (148, 163, 184),
+        1,
+        cv2.LINE_AA,
+    )
+    return frame
+
+
+class VisionEngine:
+    def __init__(self, config_store: ConfigStore) -> None:
+        self.config_store = config_store
+        self._lock = threading.RLock()
+        self._cap: Optional[cv2.VideoCapture] = None
+        self.opened = False
+        self.virtual_mode = False
+        self.camera_index = 1
+        self.active_color = "blue"
+
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+        self._latest_annotated_jpg: Optional[bytes] = None
+        self._latest_mask_jpg: Optional[bytes] = None
+        self._latest_detections: Dict[str, List[Dict[str, Any]]] = {}
+        self._last_frame_ts: float = 0.0
+        self._frame_seq: int = 0
+        self._fps: float = 0.0
+
+    @staticmethod
+    def list_cameras(max_index: int = 5) -> List[int]:
+        available = []
+        for idx in range(max_index):
+            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                available.append(idx)
+                cap.release()
+        return available
+
+    def open_camera(self, index: int = 1, virtual: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            self.close_camera()
+            self.camera_index = index
+            self.virtual_mode = virtual
+            if not virtual:
+                cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+                if not cap.isOpened():
+                    cap.release()
+                    cap = cv2.VideoCapture(index)
+                if not cap.isOpened():
+                    cap.release()
+                    raise RuntimeError(f"Failed to open camera index {index}")
+                cfg = self.config_store.get()["camera"]
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(cfg.get("width", 800)))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(cfg.get("height", 600)))
+                self._cap = cap
+            self.opened = True
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+            return self.status()
+
+    def close_camera(self) -> Dict[str, Any]:
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        with self._lock:
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+            self.opened = False
+            self.virtual_mode = False
+            self._latest_annotated_jpg = None
+            self._latest_mask_jpg = None
+            self._latest_detections = {}
+        return self.status()
+
+    def set_active_color(self, color: str) -> None:
+        self.active_color = color.lower().strip()
+
+    def _detect_color(
+        self,
+        hsv_img: np.ndarray,
+        hsv_range: Dict[str, int],
+        min_area: int,
+        max_area: int,
+        shape_filter: str,
+        cal: Dict[str, Any],
+        w: int,
+        h: int,
+    ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+        h_min = int(hsv_range["h_min"])
+        h_max = int(hsv_range["h_max"])
+        s_min = int(hsv_range["s_min"])
+        s_max = int(hsv_range["s_max"])
+        v_min = int(hsv_range["v_min"])
+        v_max = int(hsv_range["v_max"])
+
+        if h_min <= h_max:
+            low = np.array([h_min, s_min, v_min], dtype=np.uint8)
+            high = np.array([h_max, s_max, v_max], dtype=np.uint8)
+            mask = cv2.inRange(hsv_img, low, high)
+        else:
+            # Wrap-around hue (e.g. Red 165..180 and 0..12)
+            m1 = cv2.inRange(
+                hsv_img,
+                np.array([h_min, s_min, v_min], dtype=np.uint8),
+                np.array([180, s_max, v_max], dtype=np.uint8),
+            )
+            m2 = cv2.inRange(
+                hsv_img,
+                np.array([0, s_min, v_min], dtype=np.uint8),
+                np.array([h_max, s_max, v_max], dtype=np.uint8),
+            )
+            mask = cv2.bitwise_or(m1, m2)
+
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        items: List[Dict[str, Any]] = []
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if area < min_area or area > max_area:
+                continue
+            hull_area = cv2.contourArea(cv2.convexHull(c))
+            if hull_area > 0 and (area / hull_area) < 0.72:
+                continue
+            perim = cv2.arcLength(c, True)
+            circularity = (4.0 * math.pi * area / (perim * perim)) if perim > 0 else 0.0
+            rect = cv2.minAreaRect(c)
+            (cx, cy), (rw, rh), angle = rect
+            if rw < 8 or rh < 8:
+                continue
+            # Normalize OpenCV minAreaRect angle to [-45, 45] for symmetric 4-finger gripper
+            if rw < rh:
+                angle += 90.0
+            if angle > 45.0:
+                angle -= 90.0
+            if angle < -45.0:
+                angle += 90.0
+            aspect = max(rw, rh) / max(min(rw, rh), 1.0)
+            if aspect > 2.2:
+                continue
+            shape = "circle" if circularity > 0.78 else "square" if aspect < 1.35 else "rect"
+
+            if shape_filter == "square" and shape not in ("square", "rect"):
+                continue
+            if shape_filter == "circle" and shape != "circle":
+                continue
+
+            arm_x, arm_y = pixel_to_arm(cx, cy, w, h, cal)
+            box = cv2.boxPoints(rect).astype(int).tolist()
+            items.append({
+                "cx": round(float(cx), 1),
+                "cy": round(float(cy), 1),
+                "arm_x": arm_x,
+                "arm_y": arm_y,
+                "angle": round(float(angle), 1),
+                "area": round(float(area), 0),
+                "shape": shape,
+                "box": box,
+            })
+
+        items.sort(key=lambda d: d["area"], reverse=True)
+        return mask, items
+
+    def _process_frame(self, frame: np.ndarray) -> None:
+        cfg = self.config_store.get()
+        cam_cfg = cfg["camera"]
+        if cam_cfg.get("flip_h"):
+            frame = cv2.flip(frame, 1)
+        if cam_cfg.get("flip_v"):
+            frame = cv2.flip(frame, 0)
+
+        h, w = frame.shape[:2]
+        blurred = cv2.GaussianBlur(frame, (5, 5), 0)
+        hsv_img = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+
+        cal = cfg["calibration"]
+        auto = cfg["automation"]
+        min_area = int(auto.get("min_area", 600))
+        max_area = int(auto.get("max_area", 25000))
+        shape_filter = auto.get("shape_filter", "any")
+        enabled_colors = set(auto.get("target_colors", [])) | {self.active_color}
+
+        annotated = frame.copy()
+        detections: Dict[str, List[Dict[str, Any]]] = {}
+        active_mask = np.zeros((h, w), dtype=np.uint8)
+
+        for color_name, hsv_range in cfg["hsv_presets"].items():
+            if color_name not in enabled_colors:
+                detections[color_name] = []
+                continue
+            mask, items = self._detect_color(hsv_img, hsv_range, min_area, max_area, shape_filter, cal, w, h)
+            detections[color_name] = items
+            if color_name == self.active_color:
+                active_mask = mask
+
+            bgr = COLOR_BGR.get(color_name, (255, 255, 255))
+            for item in items:
+                pts = np.array(item["box"], dtype=np.int32)
+                cv2.drawContours(annotated, [pts], 0, bgr, 2)
+                cx_i, cy_i = int(item["cx"]), int(item["cy"])
+                cv2.circle(annotated, (cx_i, cy_i), 5, bgr, -1)
+                label = f"{color_name.upper()} ({item['arm_x']}, {item['arm_y']})"
+                cv2.putText(
+                    annotated,
+                    label,
+                    (max(6, cx_i - 55), max(18, cy_i - 12)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    bgr,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        # Draw Camera Optical Center Crosshair (Cyan)
+        cx0, cy0 = w // 2, h // 2
+        cv2.line(annotated, (cx0 - 18, cy0), (cx0 + 18, cy0), (255, 220, 0), 1)
+        cv2.line(annotated, (cx0, cy0 - 18), (cx0, cy0 + 18), (255, 220, 0), 1)
+        cv2.circle(annotated, (cx0, cy0), 6, (255, 220, 0), 1)
+
+        # Draw Gripper Alignment Offset Crosshair (Orange)
+        off = cal["gripper_offset"]
+        dx_px = int((float(off.get("dx", 0.0)) / max(float(cal["x_mult"]), 1.0)) * w)
+        dy_px = int((-float(off.get("dy", 0.0)) / max(float(cal["y_mult"]), 1.0)) * h)
+        gx, gy = cx0 - dx_px, cy0 - dy_px
+        if abs(dx_px) > 1 or abs(dy_px) > 1:
+            cv2.line(annotated, (gx - 14, gy), (gx + 14, gy), (0, 165, 255), 2)
+            cv2.line(annotated, (gx, gy - 14), (gx, gy + 14), (0, 165, 255), 2)
+            cv2.putText(
+                annotated,
+                "GRIPPER",
+                (gx + 8, gy - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (0, 165, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        ok1, buf_ann = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        ok2, buf_msk = cv2.imencode(".jpg", active_mask, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        with self._lock:
+            if ok1:
+                self._latest_annotated_jpg = buf_ann.tobytes()
+            if ok2:
+                self._latest_mask_jpg = buf_msk.tobytes()
+            self._latest_detections = detections
+            self._last_frame_ts = time.time()
+            self._frame_seq += 1
+
+    def _loop(self) -> None:
+        last_t = time.time()
+        frames = 0
+        while self._running:
+            frame = None
+            if self.virtual_mode:
+                cfg = self.config_store.get()["camera"]
+                frame = _generate_virtual_frame(int(cfg.get("width", 800)), int(cfg.get("height", 600)))
+                time.sleep(0.03)
+            elif self._cap is not None:
+                ok, frm = self._cap.read()
+                if ok and frm is not None:
+                    frame = frm
+                else:
+                    time.sleep(0.02)
+            if frame is not None:
+                self._process_frame(frame)
+                frames += 1
+                now = time.time()
+                if now - last_t >= 1.0:
+                    self._fps = round(frames / (now - last_t), 1)
+                    frames = 0
+                    last_t = now
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            ann_b64 = (
+                base64.b64encode(self._latest_annotated_jpg).decode("ascii")
+                if self._latest_annotated_jpg
+                else None
+            )
+            msk_b64 = (
+                base64.b64encode(self._latest_mask_jpg).decode("ascii")
+                if self._latest_mask_jpg
+                else None
+            )
+            return {
+                "opened": self.opened,
+                "virtual": self.virtual_mode,
+                "index": self.camera_index,
+                "active_color": self.active_color,
+                "fps": self._fps,
+                "detections": self._latest_detections,
+                "annotated_b64": ann_b64,
+                "mask_b64": msk_b64,
+            }
+
+    def get_detections(self) -> Dict[str, List[Dict[str, Any]]]:
+        with self._lock:
+            return dict(self._latest_detections)
+
+    def wait_for_fresh_frame(self, after_ts: float, min_frames: int = 4, timeout: float = 1.5) -> Dict[str, List[Dict[str, Any]]]:
+        """Waits until at least `min_frames` new camera frames have been processed after `after_ts`."""
+        start_seq = None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                if self._last_frame_ts > after_ts:
+                    if start_seq is None:
+                        start_seq = self._frame_seq
+                    if self._frame_seq - start_seq >= min_frames:
+                        return dict(self._latest_detections)
+            time.sleep(0.03)
+        return self.get_detections()
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "opened": self.opened,
+            "virtual": self.virtual_mode,
+            "index": self.camera_index,
+            "active_color": self.active_color,
+            "fps": self._fps,
+        }

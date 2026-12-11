@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+websockets
+pyserial
+opencv-python
+numpy
+python-multipart
+pydantic
