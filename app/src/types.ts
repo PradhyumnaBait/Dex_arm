@@ -6,6 +6,20 @@ export interface ArmPosition {
   a: number;
   b: number;
   c: number;
+  urdf_a?: number;
+  urdf_b?: number;
+  urdf_c?: number;
+}
+
+export interface ArmDynamics {
+  manipulability: number;
+  dexterity_pct: number;
+  singularity_status: "optimal" | "boundary" | "singular_near" | string;
+  torques_nm: { a: number; b: number; c: number };
+  gravity_torques_nm: { b: number; c: number };
+  inertia_diag: { a: number; b: number; c: number };
+  torque_load_pct: number;
+  payload_g: number;
 }
 
 export interface ArmStatus {
@@ -18,7 +32,9 @@ export interface ArmStatus {
   gripper_state: "release" | "pick" | "neutral" | "off" | string;
   wrist_angle: number;
   work_height: number;
+  payload_g?: number;
   position: ArmPosition;
+  dynamics?: ArmDynamics;
 }
 
 export interface DetectedBlock {

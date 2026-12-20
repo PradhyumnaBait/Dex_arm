@@ -8,12 +8,134 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import serial
 import serial.tools.list_ports
 
-# DexArm physical safety limits (from DexArm.urdf & Rotrics Studio)
+from dexarm_dynamics import compute_arm_dynamics, plan_cubic_trajectory
+
+# DexArm physical safety limits (from Official Specs R380mm, Marlin_For_DexArm & Rotrics Studio)
 MIN_RADIUS_MM = 135.0
-MAX_RADIUS_MM = 370.0
+MAX_RADIUS_MM = 380.0
 MAX_BASE_ANGLE_DEG = 110.0
-MIN_Z_MM = -120.0
-MAX_Z_MM = 170.0
+MIN_Z_MM = -127.0
+MAX_Z_MM = 167.0
+MAX_FEEDRATE_MM_MIN = 30000  # 500 mm/s max Cartesian speed spec
+
+# Official Marlin_For_DexArm firmware constants (dexarm_position_config.h)
+ARM_L = 150.0
+START_A_ANGLE = 90.0
+START_B_ANGLE = 105.24
+START_C_ANGLE = 99.60
+OFFSET_ROT = 12.5
+MODULE_OFFSETS_MM = {
+    "pen holder": 101.5 + OFFSET_ROT,
+    "laser": 88.217 + OFFSET_ROT,
+    "air picker": 105.0 + OFFSET_ROT,
+    "soft gripper": 105.0 + OFFSET_ROT,
+    "3d printing": 92.6 + OFFSET_ROT,
+    "rotary air picker": 109.5 + OFFSET_ROT,
+    "rotary soft gripper": 109.5 + OFFSET_ROT,
+}
+
+# Community DexArm.urdf structural offsets:
+# Shoulder pivot B_Rot->In_1 = (0, -20mm, 130mm)
+# In_1->Join = (0, -11.2mm, 150.0mm), In_2->EE = (0, -138.0mm, -58.0mm)
+# EE->GripperMount->GripperAxis = (0, -110.0mm, +10.0mm)
+URDF_L1 = math.hypot(11.2, 150.0)
+URDF_L2 = math.hypot(138.0, 58.0)
+URDF_B_ZERO_DEG = math.degrees(math.atan2(150.0, 11.2))
+URDF_C_ZERO_DEG = math.degrees(math.atan2(138.0, 58.0))
+URDF_RADIAL_OFFSET_MM = 130.0  # 20mm shoulder-to-base + 110mm EE-to-GripperAxis
+
+
+def get_module_offset(module_type: str = "rotary soft gripper") -> float:
+    return MODULE_OFFSETS_MM.get(module_type.lower().strip(), MODULE_OFFSETS_MM["rotary soft gripper"])
+
+
+def marlin_ik(
+    x: float, y: float, z: float, dexarm_offset: float = MODULE_OFFSETS_MM["rotary soft gripper"]
+) -> Dict[str, float]:
+    """Exact Marlin_For_DexArm inverse kinematics (dexarm.cpp -> inverse_kinematics_dexarm)."""
+    r_tot = math.hypot(x, y)
+    s = max(10.0, r_tot - dexarm_offset)
+    d = min(2.0 * ARM_L - 0.5, max(20.0, math.hypot(s, z)))
+    cos_arg = max(-1.0, min(1.0, d / (2.0 * ARM_L)))
+    thb1 = math.degrees(math.acos(cos_arg))
+    thb2 = math.degrees(math.atan2(z, s))
+    angle_left = thb1 + thb2
+    angle_right = 90.0 + (thb2 - thb1)
+    a_marlin = math.degrees(math.atan2(x, y))
+    b_marlin = START_B_ANGLE - angle_left
+    c_marlin = angle_right - START_C_ANGLE
+    return {
+        "a": round(a_marlin, 2),
+        "b": round(b_marlin, 2),
+        "c": round(c_marlin, 2),
+    }
+
+
+def marlin_fk(
+    a_deg: float,
+    b_deg: float,
+    c_deg: float,
+    dexarm_offset: float = MODULE_OFFSETS_MM["rotary soft gripper"],
+) -> Tuple[float, float, float]:
+    """Exact Marlin_For_DexArm forward kinematics (dexarm.cpp -> forward_kinematics_DEXARM)."""
+    angle_left = math.radians(START_B_ANGLE - b_deg)
+    angle_right = math.radians(START_C_ANGLE + c_deg)
+    l1 = ARM_L * math.cos(angle_left) + ARM_L * math.sin(angle_right) + dexarm_offset
+    z = ARM_L * math.sin(angle_left) - ARM_L * math.cos(angle_right)
+    a_rad = math.radians(a_deg)
+    x = l1 * math.sin(a_rad)
+    y = l1 * math.cos(a_rad)
+    return round(x, 2), round(y, 2), round(z, 2)
+
+
+def marlin_theta_to_urdf(a_deg: float, b_deg: float, c_deg: float) -> Dict[str, float]:
+    """Converts Marlin M114 (A, B, C) encoder degrees into DexArm.urdf joint degrees."""
+    angle_left = START_B_ANGLE - b_deg
+    angle_right = START_C_ANGLE + c_deg
+    return {
+        "urdf_a": round(-a_deg, 2),
+        "urdf_b": round(URDF_B_ZERO_DEG - angle_left, 2),
+        "urdf_c": round(URDF_C_ZERO_DEG - angle_right, 2),
+    }
+
+
+def compute_urdf_ik(x: float, y: float, z: float) -> Dict[str, float]:
+    """
+    Exact inverse kinematics for DexArm.urdf geometry so the 3D GripperAxis center
+    matches target (X, Y, Z) to <0.2 mm while EE stays strictly level with the table.
+    """
+    urdf_a = -math.degrees(math.atan2(x, y if abs(x) > 1e-6 or y > 0 else 1.0))
+    r_tip = math.hypot(x, y)
+    dr = max(25.0, min(r_tip - URDF_RADIAL_OFFSET_MM, URDF_L1 + URDF_L2 - 1.0))
+    dz = max(MIN_Z_MM, min(z, MAX_Z_MM))
+
+    d = max(30.0, min(math.hypot(dr, dz), URDF_L1 + URDF_L2 - 1.0))
+    alpha = math.atan2(dz, dr)
+    cos_beta = max(-1.0, min(1.0, (URDF_L1 * URDF_L1 + d * d - URDF_L2 * URDF_L2) / (2.0 * URDF_L1 * d)))
+    beta = math.acos(cos_beta)
+
+    theta1 = alpha + beta
+    urdf_b = URDF_B_ZERO_DEG - math.degrees(theta1)
+
+    dr_j = URDF_L1 * math.cos(theta1)
+    dz_j = URDF_L1 * math.sin(theta1)
+    theta2 = math.atan2(dz - dz_j, dr - dr_j)
+    urdf_c = (URDF_C_ZERO_DEG - 90.0) - math.degrees(theta2)
+
+    return {
+        "urdf_a": round(urdf_a, 2),
+        "urdf_b": round(urdf_b, 2),
+        "urdf_c": round(urdf_c, 2),
+    }
+
+
+def compute_twin_state(
+    x: float, y: float, z: float, module_type: str = "rotary soft gripper"
+) -> Dict[str, float]:
+    """Computes both Marlin firmware Theta (a,b,c) and DexArm.urdf joint angles (urdf_a,b,c)."""
+    state = marlin_ik(x, y, z, get_module_offset(module_type))
+    state.update(compute_urdf_ik(x, y, z))
+    return state
 
 
 def validate_workspace_target(x: float, y: float, z: float) -> Tuple[float, float, float]:
@@ -89,12 +211,13 @@ class DexArmController:
         self.gripper_state = "neutral"  # release | pick | neutral | off
         self.wrist_angle = 0.0
         self.work_height = 0.0
+        self.payload_g: Optional[float] = None
         self.position: Dict[str, float] = {
             "x": 0.0,
             "y": 300.0,
             "z": 0.0,
             "e": 0.0,
-            **compute_ik_theta(0.0, 300.0, 0.0),
+            **compute_twin_state(0.0, 300.0, 0.0, self.module_type),
         }
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
 
@@ -242,7 +365,7 @@ class DexArmController:
             self.position["x"] = 0.0
             self.position["y"] = 300.0
             self.position["z"] = 0.0
-            self.position.update(compute_ik_theta(0.0, 300.0, 0.0))
+            self.position.update(compute_twin_state(0.0, 300.0, 0.0, self.module_type))
             self.is_homed = True
             time.sleep(0.12)
             return ["ok"]
@@ -261,7 +384,7 @@ class DexArmController:
             self.position["x"] = nx
             self.position["y"] = ny
             self.position["z"] = nz
-            self.position.update(compute_ik_theta(nx, ny, nz))
+            self.position.update(compute_twin_state(nx, ny, nz, self.module_type))
             time.sleep(0.06)
             return ["ok"]
         if upper.startswith("M1000"):
@@ -358,7 +481,7 @@ class DexArmController:
             self.position["x"] = tx
             self.position["y"] = ty
             self.position["z"] = tz
-            self.position.update(compute_ik_theta(tx, ty, tz))
+            self.position.update(compute_twin_state(tx, ty, tz, self.module_type))
         return self.position
 
     def jog(self, axis: str, delta: float, feedrate: int = 2000) -> Dict[str, Any]:
@@ -374,7 +497,9 @@ class DexArmController:
         if self.simulated:
             self.position[axis.lower()] = round(self.position[axis.lower()] + delta, 2)
             self.position.update(
-                compute_ik_theta(self.position["x"], self.position["y"], self.position["z"])
+                compute_twin_state(
+                    self.position["x"], self.position["y"], self.position["z"], self.module_type
+                )
             )
             self._log("TX", f"G91 -> G0 {axis}{delta} F{feedrate} -> G90")
             return self.position
@@ -386,6 +511,7 @@ class DexArmController:
 
     def refresh_position(self) -> Dict[str, Any]:
         lines = self.send_raw("M114", timeout=3.0)
+        got_theta = False
         for line in lines:
             if "X:" in line and "Y:" in line and "Z:" in line:
                 nums = re.findall(r"[-+]?\d*\.\d+|\d+", line)
@@ -397,12 +523,34 @@ class DexArmController:
             if "DEXARM Theta" in line:
                 nums = re.findall(r"[-+]?\d*\.\d+|\d+", line)
                 if len(nums) >= 3:
+                    got_theta = True
                     self.position["a"] = float(nums[0])
                     self.position["b"] = float(nums[1])
                     self.position["c"] = float(nums[2])
-        if not any("DEXARM Theta" in l for l in lines):
+        if got_theta:
+            # Verify whether hardware encoder Theta matches reported X,Y,Z; if consistent, use exact
+            # URDF IK so the 3D gripper TCP aligns with table coordinates; otherwise drive from encoders.
+            fk_x, fk_y, fk_z = marlin_fk(
+                self.position["a"],
+                self.position["b"],
+                self.position["c"],
+                get_module_offset(self.module_type),
+            )
+            if (
+                abs(fk_x - self.position["x"]) < 3.0
+                and abs(fk_y - self.position["y"]) < 3.0
+                and abs(fk_z - self.position["z"]) < 3.0
+            ):
+                self.position.update(compute_urdf_ik(self.position["x"], self.position["y"], self.position["z"]))
+            else:
+                self.position.update(
+                    marlin_theta_to_urdf(self.position["a"], self.position["b"], self.position["c"])
+                )
+        else:
             self.position.update(
-                compute_ik_theta(self.position["x"], self.position["y"], self.position["z"])
+                compute_twin_state(
+                    self.position["x"], self.position["y"], self.position["z"], self.module_type
+                )
             )
         return self.position
 
@@ -472,7 +620,36 @@ class DexArmController:
                 pass
         self.gripper_state = "off"
 
+    def effective_payload_g(self) -> float:
+        if self.payload_g is not None:
+            return self.payload_g
+        return 25.0 if self.gripper_state == "pick" else 0.0
+
+    def set_payload_g(self, grams: Optional[float]) -> float:
+        if grams is None:
+            self.payload_g = None
+        else:
+            self.payload_g = max(0.0, min(500.0, float(grams)))
+        return self.effective_payload_g()
+
+    def plan_move_trajectory(
+        self, x: float, y: float, z: float, duration_s: float = 0.0
+    ) -> Dict[str, Any]:
+        tx, ty, tz = validate_workspace_target(x, y, z)
+        q0 = (self.position["a"], self.position["b"], self.position["c"])
+        tgt = marlin_ik(tx, ty, tz, get_module_offset(self.module_type))
+        qf = (tgt["a"], tgt["b"], tgt["c"])
+        return plan_cubic_trajectory(q0, qf, duration_s=duration_s)
+
     def status(self) -> Dict[str, Any]:
+        eff_payload = self.effective_payload_g()
+        dyn = compute_arm_dynamics(
+            self.position["a"],
+            self.position["b"],
+            self.position["c"],
+            get_module_offset(self.module_type),
+            payload_g=eff_payload,
+        )
         return {
             "connected": self.connected,
             "simulated": self.simulated,
@@ -484,5 +661,7 @@ class DexArmController:
             "gripper_state": self.gripper_state,
             "wrist_angle": self.wrist_angle,
             "work_height": self.work_height,
+            "payload_g": eff_payload,
             "position": dict(self.position),
+            "dynamics": dyn,
         }

@@ -81,7 +81,7 @@
   <joint name="B_Rot->In_1" type="revolute">
     <parent link="B_Rot" />
     <child link="In_1" />
-    <limit effort="30" lower="0" upper="1.57" velocity="1.74533" />
+    <limit effort="30" lower="-0.45" upper="1.57" velocity="1.74533" />
     <origin xyz="0 -0.02 0.13" rpy="0 0 0"/>
     <axis xyz="1 0 0" />
   </joint>
@@ -104,7 +104,7 @@
   <joint name="In_1->Join" type="revolute">
     <parent link="In_1" />
     <child link="Join" />
-    <limit effort="30" lower="-1.57" upper="0" velocity="1.74533" />
+    <limit effort="30" lower="-1.57" upper="0.45" velocity="1.74533" />
     <origin xyz="0 -0.0112 0.15" rpy="0 0 0"/>
     <axis xyz="1 0 0" />
     <mimic joint="B_Rot->In_1" multiplier="-1" offset="0" />
@@ -128,7 +128,7 @@
   <joint name="Join->In_2" type="revolute">
     <parent link="Join" />
     <child link="In_2" />
-    <limit effort="30" lower="-0.6" upper="1.2" velocity="1.74533" />
+    <limit effort="30" lower="-0.8" upper="1.45" velocity="1.74533" />
     <origin xyz="0.0 -0.0003 -0.0003" rpy="0 0 0"/>
     <axis xyz="1 0 0" />
   </joint>
@@ -156,27 +156,26 @@
     <mimic joint="Join->In_2" multiplier="-1" offset="0" />
   </joint>
 
-  <!-- The remaining components and joints are not functional -->
-  <!-- Base to outer Arm 1 -->
+  <!-- Parallel 4-bar linkage rod: Base to outer Arm 1 (pinned on B_Rot rear ear) -->
   <link name="Out_1">
     <visual>
-      <origin xyz="0 0.005 -0.301" rpy="0 0 0" />
+      <origin xyz="0 -0.0066 -0.1497" rpy="0 0 0" />
       <geometry>
         <mesh filename="./STL/06-Out_1.stl" scale="0.001 0.001 0.001"/>
       </geometry>
     </visual>
     <collision>
-      <origin xyz="0 0.003 -0.305" rpy="0 0 0"/>
+      <origin xyz="0 -0.0066 -0.1497" rpy="0 0 0"/>
       <geometry>
         <mesh filename="./STL/06-Out_1.stl" scale="0.001 0.001 0.001"/>
       </geometry>
     </collision>
   </link>
-  <joint name="Join->Out_1" type="revolute">
-    <parent link="Join" />
+  <joint name="B_Rot->Out_1" type="revolute">
+    <parent link="B_Rot" />
     <child link="Out_1" />
-    <limit effort="30" lower="0" upper="1.57" velocity="1.74533" />
-    <origin xyz="0 0.0285 0.024" rpy="0 0 0"/>
+    <limit effort="30" lower="-0.45" upper="1.57" velocity="1.74533" />
+    <origin xyz="0 0.0089 0.1527" rpy="0 0 0"/>
     <axis xyz="1 0 0" />
     <mimic joint="B_Rot->In_1" multiplier="1" offset="0" />
   </joint>
@@ -199,7 +198,7 @@
   <joint name="Join->Out_2" type="revolute">
     <parent link="Join" />
     <child link="Out_2" />
-    <limit effort="30" lower="-0.6" upper="1.2" velocity="1.74533" />
+    <limit effort="30" lower="-0.8" upper="1.45" velocity="1.74533" />
     <origin xyz="0 -0.024 0.0294" rpy="0 0 0"/>
     <axis xyz="1 0 0" />
     <mimic joint="Join->In_2" multiplier="1" offset="0" />

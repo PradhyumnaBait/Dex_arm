@@ -208,14 +208,19 @@ export const ControlPanel: React.FC<Props> = ({ arm, onError }) => {
           </div>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-slate-600 font-medium">Speed (mm/min)</span>
+          <div>
+            <span className="text-slate-600 font-medium">Speed (mm/min)</span>
+            <div className="text-[10px] font-mono text-slate-400">
+              {(speed / 60).toFixed(0)} mm/s (max 500)
+            </div>
+          </div>
           <input
             type="number"
             value={speed}
             min={100}
-            max={6000}
-            step={100}
-            onChange={(e) => setSpeed(Number(e.target.value))}
+            max={30000}
+            step={200}
+            onChange={(e) => setSpeed(Math.min(30000, Math.max(60, Number(e.target.value))))}
             className="w-24 bg-[#F8FAFC] border border-slate-200 rounded-lg px-2.5 py-1 text-center font-mono tabular-nums text-slate-900 focus:outline-none focus:border-blue-500"
           />
         </div>

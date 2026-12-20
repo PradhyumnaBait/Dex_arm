@@ -287,6 +287,7 @@ export function App() {
                   detections={vision.detections}
                   placePositions={config?.place_positions || {}}
                   lockedTrackId={vision.locked_track_id}
+                  calibration={config?.calibration}
                 />
               </div>
               <div className="flex-1 min-w-0 h-full">
@@ -312,6 +313,7 @@ export function App() {
                 detections={vision.detections}
                 placePositions={config?.place_positions || {}}
                 lockedTrackId={vision.locked_track_id}
+                calibration={config?.calibration}
               />
             </div>
           )}

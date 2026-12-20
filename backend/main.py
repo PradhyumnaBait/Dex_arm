@@ -20,7 +20,6 @@ from experience_logger import ExperienceLogger
 from ml_policy import ResidualPolicyRunner
 from vision_engine import VisionEngine, compute_ee_basis, pixel_to_cam_local_mm
 
-app = FastAPI(title="DexArm Studio & Vision Server", version="1.1.0")
 app = FastAPI(title="DexArm Studio & Vision Server", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
@@ -36,7 +35,6 @@ vision = VisionEngine(
     config_store,
     pose_provider=lambda: (arm.position["x"], arm.position["y"], arm.position["z"]),
 )
-automation = AutomationEngine(arm, vision, config_store)
 exp_logger = ExperienceLogger()
 ml_policy = ResidualPolicyRunner()
 automation = AutomationEngine(arm, vision, config_store, logger=exp_logger, policy=ml_policy)
@@ -195,6 +193,30 @@ def arm_module(req: ModuleReq) -> Dict[str, Any]:
     try:
         arm.set_module_type(req.module_type)
         return {"module_type": arm.module_type}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class PayloadReq(BaseModel):
+    payload_g: Optional[float] = None
+
+
+class TrajectoryReq(BaseModel):
+    x: float
+    y: float
+    z: float
+    duration_s: float = 0.0
+
+
+@app.post("/api/arm/payload")
+def arm_payload(req: PayloadReq) -> Dict[str, Any]:
+    return {"payload_g": arm.set_payload_g(req.payload_g)}
+
+
+@app.post("/api/arm/trajectory")
+def arm_trajectory(req: TrajectoryReq) -> Dict[str, Any]:
+    try:
+        return arm.plan_move_trajectory(req.x, req.y, req.z, req.duration_s)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
