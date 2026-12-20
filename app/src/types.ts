@@ -22,14 +22,22 @@ export interface ArmStatus {
 }
 
 export interface DetectedBlock {
+  track_id?: number;
+  color?: string;
   cx: number;
   cy: number;
+  vx_px?: number;
+  vy_px?: number;
+  speed_px?: number;
+  width_px?: number;
   arm_x: number;
   arm_y: number;
   angle: number;
   area: number;
   shape: "square" | "circle" | "rect";
   box: number[][];
+  locked?: boolean;
+  missed?: number;
 }
 
 export interface VisionSnapshot {
@@ -38,6 +46,8 @@ export interface VisionSnapshot {
   index: number;
   active_color: string;
   fps: number;
+  frame_size?: [number, number];
+  locked_track_id?: number | null;
   detections: Record<string, DetectedBlock[]>;
   annotated_b64: string | null;
   mask_b64: string | null;
@@ -45,6 +55,7 @@ export interface VisionSnapshot {
 
 export interface AutomationStatus {
   running: boolean;
+  mode?: "static_sort" | "track_follow" | "track_autopick";
   phase: string;
   message: string;
   active_target: {
@@ -76,11 +87,19 @@ export interface AppConfig {
   serial: { port: string; baud: number };
   camera: { index: number; width: number; height: number; flip_h: boolean; flip_v: boolean };
   calibration: {
-    mode: "offset" | "homography";
+    mode: "kinematic" | "offset" | "homography";
     view_pos: [number, number, number];
     x_mult: number;
     y_mult: number;
     gripper_offset: { dx: number; dy: number; angle_deg: number };
+    kinematic: {
+      block_size_mm: number;
+      px_per_mm_ref: number;
+      z_ref: number;
+      d_radial: number;
+      d_lateral: number;
+      cam_mount_deg?: number;
+    };
     homography: number[][] | null;
     homography_pixels: number[][];
     homography_robots: number[][];
@@ -102,7 +121,18 @@ export interface AppConfig {
     shape_filter: string;
     align_wrist: boolean;
     continuous: boolean;
+    ml_assist?: boolean;
   };
+}
+
+export interface MlStatus {
+  loaded: boolean;
+  training: boolean;
+  total_episodes: number;
+  successful_episodes: number;
+  failed_episodes: number;
+  success_rate: number;
+  recent_20_rate: number;
 }
 
 export interface TeachStep {
@@ -121,5 +151,6 @@ export interface WsPayload {
   arm: ArmStatus;
   vision: VisionSnapshot;
   automation: AutomationStatus;
+  ml?: MlStatus;
   logs: GcodeLog[];
 }

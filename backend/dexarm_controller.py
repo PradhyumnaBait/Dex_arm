@@ -34,34 +34,38 @@ def validate_workspace_target(x: float, y: float, z: float) -> Tuple[float, floa
 
 def compute_ik_theta(x: float, y: float, z: float) -> Dict[str, float]:
     """
-    Approximate DexArm inverse kinematics for 3D URDF visualization in simulation mode.
-    Returns joint angles in degrees:
-      a: base rotation (B_Fix -> B_Rot)
-      b: inner arm 1 pitch (B_Rot -> In_1)
-      c: forearm pitch (Join -> In_2)
+    Exact inverse kinematics matched to DexArm.urdf joint geometry:
+      - Shoulder B_Rot->In_1 at (r0=20mm, z0=130mm)
+      - Upper arm In_1->Join vector (11.2, 150.0)mm -> L1=150.42mm, phi1=4.27 deg
+      - Forearm In_2->EE vector (138.0, -58.0)mm -> L2=149.69mm, phi2=22.80 deg below horiz
+      - Soft gripper tip overhang from EE: r_tool=110mm, z_tool=-75mm
+      - DexArm Home (0, 300, 0) corresponds to tip height ~165mm above base table (Z=0)
     """
     a_rad = math.atan2(-x, max(y, 1.0))
-    r = math.hypot(x, y)
-    r_eff = max(80.0, min(r - 55.0, 290.0))
-    z_eff = max(-120.0, min(z - 10.0, 220.0))
-    L1 = 150.0
-    L2 = 150.0
-    d = math.hypot(r_eff, z_eff)
-    d = max(40.0, min(d, L1 + L2 - 2.0))
+    r_tip = math.hypot(x, y)
 
-    cos_elbow = (L1 * L1 + L2 * L2 - d * d) / (2 * L1 * L2)
-    cos_elbow = max(-1.0, min(1.0, cos_elbow))
-    elbow_interior = math.acos(cos_elbow)
+    # EE target relative to shoulder pivot (r0=20, z0=130)
+    dr = max(45.0, min(r_tip - 130.0, 290.0))
+    dz = max(-90.0, min((165.0 + z + 75.0) - 130.0, 240.0))
 
-    alpha = math.atan2(z_eff, r_eff)
-    cos_beta = (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d)
-    cos_beta = max(-1.0, min(1.0, cos_beta))
+    L1 = 150.418
+    phi1 = math.atan2(11.2, 150.0)
+    L2 = 149.693
+    phi2 = math.atan2(58.0, 138.0)
+
+    d = max(40.0, min(math.hypot(dr, dz), L1 + L2 - 1.5))
+    alpha = math.atan2(dz, dr)
+    cos_beta = max(-1.0, min(1.0, (L1 * L1 + d * d - L2 * L2) / (2.0 * L1 * d)))
     beta = math.acos(cos_beta)
 
-    shoulder_from_horiz = alpha + beta
-    b_rad = max(0.0, min(math.pi / 2 - shoulder_from_horiz, 1.57))
-    forearm_angle = shoulder_from_horiz - (math.pi - elbow_interior)
-    c_rad = max(-0.6, min(-forearm_angle, 1.2))
+    theta1_horiz = alpha + beta
+    b_rad = max(0.0, min((math.pi / 2.0 - phi1) - theta1_horiz, 1.57))
+
+    # Recompute exact Join -> EE vector from clamped b_rad
+    dr_j = L1 * math.cos((math.pi / 2.0 - phi1) - b_rad)
+    dz_j = L1 * math.sin((math.pi / 2.0 - phi1) - b_rad)
+    theta2_horiz = math.atan2(dz - dz_j, dr - dr_j)
+    c_rad = max(-0.6, min(-phi2 - theta2_horiz, 1.2))
 
     return {
         "a": round(math.degrees(a_rad), 2),

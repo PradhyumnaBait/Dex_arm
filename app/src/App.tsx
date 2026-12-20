@@ -19,6 +19,7 @@ import type {
   ArmStatus,
   AutomationStatus,
   GcodeLog,
+  MlStatus,
   VisionSnapshot,
   WsPayload,
 } from "./types";
@@ -61,6 +62,15 @@ export function App() {
   const [arm, setArm] = useState<ArmStatus>(DEFAULT_ARM);
   const [vision, setVision] = useState<VisionSnapshot>(DEFAULT_VISION);
   const [automation, setAutomation] = useState<AutomationStatus>(DEFAULT_AUTO);
+  const [ml, setMl] = useState<MlStatus>({
+    loaded: false,
+    training: false,
+    total_episodes: 0,
+    successful_episodes: 0,
+    failed_episodes: 0,
+    success_rate: 0,
+    recent_20_rate: 0,
+  });
   const [logs, setLogs] = useState<GcodeLog[]>([]);
   const [config, setConfig] = useState<AppConfig | null>(null);
 
@@ -116,6 +126,7 @@ export function App() {
           setArm(data.arm);
           setVision(data.vision);
           setAutomation(data.automation);
+          if (data.ml) setMl(data.ml);
           setLogs(data.logs);
         } catch {}
       };
@@ -275,6 +286,7 @@ export function App() {
                   arm={arm}
                   detections={vision.detections}
                   placePositions={config?.place_positions || {}}
+                  lockedTrackId={vision.locked_track_id}
                 />
               </div>
               <div className="flex-1 min-w-0 h-full">
@@ -283,6 +295,7 @@ export function App() {
                     arm={arm}
                     vision={vision}
                     automation={automation}
+                    ml={ml}
                     config={config}
                     onConfigChange={setConfig}
                     onError={showError}
@@ -298,6 +311,7 @@ export function App() {
                 arm={arm}
                 detections={vision.detections}
                 placePositions={config?.place_positions || {}}
+                lockedTrackId={vision.locked_track_id}
               />
             </div>
           )}
@@ -308,6 +322,7 @@ export function App() {
                 arm={arm}
                 vision={vision}
                 automation={automation}
+                ml={ml}
                 config={config}
                 onConfigChange={setConfig}
                 onError={showError}

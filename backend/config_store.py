@@ -18,7 +18,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "flip_v": False,
     },
     "calibration": {
-        "mode": "offset",
+        "mode": "kinematic",
         "view_pos": [0.0, 250.0, 60.0],
         "x_mult": 300.0,
         "y_mult": 260.0,
@@ -26,6 +26,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "dx": 0.0,
             "dy": 0.0,
             "angle_deg": 0.0,
+        },
+        "kinematic": {
+            "block_size_mm": 25.0,
+            "px_per_mm_ref": 5.0,
+            "z_ref": 60.0,
+            "d_radial": -60.0,
+            "d_lateral": 0.0,
+            "cam_mount_deg": 0.0,
         },
         "homography": None,
         "homography_pixels": [],
@@ -54,11 +62,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "open_delay": 0.45,
         "grip_delay": 0.7,
         "neutral_delay": 0.2,
-        "min_area": 600,
-        "max_area": 25000,
+        "min_area": 500,
+        "max_area": 180000,
         "shape_filter": "any",
         "align_wrist": False,
         "continuous": False,
+        "ml_assist": False,
     },
 }
 

@@ -9,6 +9,7 @@ interface Props {
   arm: ArmStatus;
   detections: Record<string, DetectedBlock[]>;
   placePositions: Record<string, [number, number, number]>;
+  lockedTrackId?: number | null;
 }
 
 const COLOR_HEX: Record<string, number> = {
@@ -18,14 +19,20 @@ const COLOR_HEX: Record<string, number> = {
   green: 0x16a34a,
 };
 
-export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePositions }) => {
+export const DexArm3DViewer: React.FC<Props> = ({
+  arm,
+  detections,
+  placePositions,
+  lockedTrackId = null,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const robotRef = useRef<any>(null);
   const markersGroupRef = useRef<THREE.Group | null>(null);
+  const tcpGroupRef = useRef<THREE.Group | null>(null);
   const targetJointsRef = useRef({
     a: 0,
-    b: 0.4,
-    c: 0.2,
+    b: 0.09,
+    c: -0.14,
     wrist: 0,
     finger: -0.12,
   });
@@ -48,6 +55,20 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       wrist: deg2rad(arm.wrist_angle || 0),
       finger: fingerAngle,
     };
+
+    if (tcpGroupRef.current) {
+      const tx = (arm.position.x || 0) / 1000;
+      const tz = -(arm.position.y || 300) / 1000;
+      const tipH = Math.max(0.005, (165 + (arm.position.z || 0)) / 1000);
+      tcpGroupRef.current.position.set(tx, 0, tz);
+      const line = tcpGroupRef.current.getObjectByName("tcpLine") as THREE.Line | undefined;
+      if (line) {
+        line.geometry.setFromPoints([
+          new THREE.Vector3(0, tipH, 0),
+          new THREE.Vector3(0, 0.002, 0),
+        ]);
+      }
+    }
   }, [arm]);
 
   useEffect(() => {
@@ -57,6 +78,7 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       group.remove(group.children[0]);
     }
 
+    // Place zone rings
     Object.entries(placePositions).forEach(([color, [px, py]]) => {
       const ringGeo = new THREE.RingGeometry(0.016, 0.02, 28);
       const ringMat = new THREE.MeshBasicMaterial({
@@ -71,23 +93,38 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       group.add(ring);
     });
 
+    // Live detected/tracked blocks
     Object.entries(detections).forEach(([color, items]) => {
       items.forEach((b) => {
-        const boxGeo = new THREE.BoxGeometry(0.028, 0.028, 0.028);
+        const isLocked = lockedTrackId != null && b.track_id === lockedTrackId;
+        const boxGeo = new THREE.BoxGeometry(0.026, 0.026, 0.026);
         const boxMat = new THREE.MeshStandardMaterial({
           color: COLOR_HEX[color] || 0x334155,
           roughness: 0.35,
           metalness: 0.08,
         });
         const mesh = new THREE.Mesh(boxGeo, boxMat);
-        mesh.position.set(b.arm_x / 1000, 0.014, -b.arm_y / 1000);
+        mesh.position.set(b.arm_x / 1000, 0.013, -b.arm_y / 1000);
         mesh.rotation.y = (b.angle * Math.PI) / 180;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         group.add(mesh);
+
+        if (isLocked) {
+          const lockRing = new THREE.Mesh(
+            new THREE.RingGeometry(0.024, 0.029, 32),
+            new THREE.MeshBasicMaterial({
+              color: 0x0284c7,
+              side: THREE.DoubleSide,
+            })
+          );
+          lockRing.rotation.x = -Math.PI / 2;
+          lockRing.position.set(b.arm_x / 1000, 0.003, -b.arm_y / 1000);
+          group.add(lockRing);
+        }
       });
     });
-  }, [detections, placePositions]);
+  }, [detections, placePositions, lockedTrackId]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -95,7 +132,7 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xeef1f5);
-    scene.fog = new THREE.Fog(0xeef1f5, 1.4, 3.2);
+    scene.fog = new THREE.Fog(0xeef1f5, 1.5, 3.4);
 
     const camera = new THREE.PerspectiveCamera(
       40,
@@ -103,7 +140,7 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       0.02,
       20
     );
-    camera.position.set(0.42, 0.36, 0.28);
+    camera.position.set(0.44, 0.36, 0.24);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     renderer.setSize(container.clientWidth, container.clientHeight);
@@ -115,35 +152,42 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.target.set(0, 0.12, -0.18);
+    controls.target.set(0, 0.14, -0.18);
     controls.update();
 
-    // Bright CAD Studio Lighting
-    scene.add(new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 0.95));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
-    keyLight.position.set(0.65, 1.25, 0.55);
+    // Crisp CAD Studio Lighting + Tight Shadow Frustum (prevents base surface blur)
+    scene.add(new THREE.HemisphereLight(0xffffff, 0xdbe2ea, 0.95));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    keyLight.position.set(0.6, 1.2, 0.5);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.width = 1024;
-    keyLight.shadow.mapSize.height = 1024;
-    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.mapSize.width = 2048;
+    keyLight.shadow.mapSize.height = 2048;
+    keyLight.shadow.camera.left = -0.5;
+    keyLight.shadow.camera.right = 0.5;
+    keyLight.shadow.camera.top = 0.5;
+    keyLight.shadow.camera.bottom = -0.5;
+    keyLight.shadow.camera.near = 0.2;
+    keyLight.shadow.camera.far = 2.5;
+    keyLight.shadow.bias = -0.0004;
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.5);
+    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.45);
     fillLight.position.set(-0.6, 0.5, -0.6);
     scene.add(fillLight);
 
-    // Subtle ground shadow plane + architectural CAD grid
-    const planeGeo = new THREE.PlaneGeometry(2.4, 2.4);
-    const planeMat = new THREE.ShadowMaterial({ opacity: 0.12 });
+    // Subtle ground contact shadow plane (offset slightly below grid to avoid z-fighting)
+    const planeGeo = new THREE.PlaneGeometry(2.0, 2.0);
+    const planeMat = new THREE.ShadowMaterial({ opacity: 0.05 });
     const groundPlane = new THREE.Mesh(planeGeo, planeMat);
     groundPlane.rotation.x = -Math.PI / 2;
+    groundPlane.position.y = -0.001;
     groundPlane.receiveShadow = true;
     scene.add(groundPlane);
 
     const grid = new THREE.GridHelper(1.0, 20, 0xcbd5e1, 0xdbe2ea);
     scene.add(grid);
 
-    // DexArm reachable workspace boundary (Rotrics Studio green arc)
+    // DexArm reachable workspace arc
     const arcPoints: THREE.Vector3[] = [];
     const rOuter = 0.37;
     const rInner = 0.14;
@@ -156,43 +200,70 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       arcPoints.push(new THREE.Vector3(Math.sin(rad) * rInner, 0.002, -Math.cos(rad) * rInner));
     }
     arcPoints.push(arcPoints[0].clone());
-    const arcGeo = new THREE.BufferGeometry().setFromPoints(arcPoints);
     const arcLine = new THREE.Line(
-      arcGeo,
+      new THREE.BufferGeometry().setFromPoints(arcPoints),
       new THREE.LineBasicMaterial({ color: 0x16a34a, transparent: true, opacity: 0.85 })
     );
     scene.add(arcLine);
+
+    // TCP Ground Projection Reticle
+    const tcpGroup = new THREE.Group();
+    const tcpRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.008, 0.011, 24),
+      new THREE.MeshBasicMaterial({ color: 0x2563eb, side: THREE.DoubleSide })
+    );
+    tcpRing.rotation.x = -Math.PI / 2;
+    tcpRing.position.y = 0.002;
+    tcpGroup.add(tcpRing);
+
+    const tcpLineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0.16, 0),
+      new THREE.Vector3(0, 0.002, 0),
+    ]);
+    const tcpLine = new THREE.Line(
+      tcpLineGeo,
+      new THREE.LineBasicMaterial({ color: 0x2563eb, transparent: true, opacity: 0.45 })
+    );
+    tcpLine.name = "tcpLine";
+    tcpGroup.add(tcpLine);
+    tcpGroupRef.current = tcpGroup;
+    scene.add(tcpGroup);
 
     const markersGroup = new THREE.Group();
     markersGroupRef.current = markersGroup;
     scene.add(markersGroup);
 
+    // Load DexArm URDF + Wrap meshes in Group so URDFLoader never overwrites our PBR materials
     const manager = new THREE.LoadingManager();
     const loader = new URDFLoader(manager);
     const stlLoader = new STLLoader(manager);
 
-    loader.loadMeshCb = (path: string, _mgr: THREE.LoadingManager, onComplete: (mesh: THREE.Object3D) => void) => {
+    loader.loadMeshCb = (path: string, _mgr: THREE.LoadingManager, onComplete: (obj: THREE.Object3D) => void) => {
       stlLoader.load(
         path,
         (geometry) => {
+          geometry.computeVertexNormals();
           const isFinger = path.includes("Finger");
-          const isWhiteBody = path.includes("00-B_Fix") || path.includes("05-EE");
-          const isJoint = path.includes("03-Join") || path.includes("GripperAxis");
+          const isWhite = path.includes("00-B_Fix") || path.includes("05-EE");
+          const isAccent = path.includes("03-Join") || path.includes("06-Out") || path.includes("07-Out") || path.includes("GripperAxis");
           const mat = new THREE.MeshStandardMaterial({
             color: isFinger
               ? 0x0284c7
-              : isWhiteBody
+              : isWhite
                 ? 0xf8fafc
-                : isJoint
+                : isAccent
                   ? 0x475569
                   : 0x1e293b,
-            roughness: isFinger ? 0.38 : isWhiteBody ? 0.32 : 0.45,
-            metalness: isFinger ? 0.08 : isWhiteBody ? 0.08 : 0.25,
+            roughness: isFinger ? 0.35 : isWhite ? 0.28 : 0.42,
+            metalness: isFinger ? 0.08 : isWhite ? 0.05 : 0.25,
           });
           const mesh = new THREE.Mesh(geometry, mat);
           mesh.castShadow = true;
           mesh.receiveShadow = true;
-          onComplete(mesh);
+          // Wrapping in Group prevents URDFLoader from resetting obj.material
+          const wrapper = new THREE.Group();
+          wrapper.add(mesh);
+          onComplete(wrapper);
         },
         undefined,
         () => onComplete(new THREE.Group())
@@ -213,7 +284,7 @@ export const DexArm3DViewer: React.FC<Props> = ({ arm, detections, placePosition
       raf = requestAnimationFrame(animate);
       const cur = currentJointsRef.current;
       const tgt = targetJointsRef.current;
-      const alpha = 0.18;
+      const alpha = 0.2;
 
       cur.a += (tgt.a - cur.a) * alpha;
       cur.b += (tgt.b - cur.b) * alpha;

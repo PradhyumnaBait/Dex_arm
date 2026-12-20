@@ -1,0 +1,109 @@
+<mujoco model="dexarm_soft_gripper">
+  <compiler angle="radian" meshdir="../app/public/urdf/STL" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+
+  <asset>
+    <mesh name="m_bfix" file="00-B_Fix.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_brot" file="01-B_Rot.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_in1" file="02-In_1.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_join" file="03-Join.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_in2" file="04-In_2.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_ee" file="05-EE.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_gmount" file="M02-GripperMount.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="m_gaxis" file="M02-GripperAxis.stl" scale="0.001 0.001 0.001"/>
+    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.93 0.94 0.96" rgb2="0.86 0.88 0.92" width="512" height="512"/>
+    <material name="mat_table" texture="grid_tex" texrepeat="12 12" reflectance="0.05"/>
+    <material name="mat_white" rgba="0.95 0.96 0.98 1"/>
+    <material name="mat_dark" rgba="0.14 0.18 0.24 1"/>
+    <material name="mat_slate" rgba="0.32 0.38 0.46 1"/>
+    <material name="mat_silicone" rgba="0.02 0.52 0.78 1"/>
+    <material name="mat_block" rgba="0.15 0.39 0.92 1"/>
+  </asset>
+
+  <default>
+    <joint armature="0.05"/>
+    <geom condim="4" solref="0.015 1.0" solimp="0.85 0.95 0.002"/>
+    <default class="visual">
+      <geom type="mesh" contype="0" conaffinity="0" group="1"/>
+    </default>
+    <default class="pad">
+      <geom type="box" friction="1.8 0.03 0.002" solref="0.015 1.0" solimp="0.85 0.95 0.002" material="mat_silicone"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.3 -0.4 1.2" dir="0 0 -1" diffuse="0.95 0.95 0.95" specular="0.2 0.2 0.2"/>
+    <geom name="table" type="plane" size="1.0 1.0 0.05" pos="0 0 0" material="mat_table" friction="0.8 0.01 0.001"/>
+
+    <!-- DexArm Base (rotated 180 deg so arm reaches toward +Y in world) -->
+    <body name="B_Fix" pos="0 0 0" euler="0 0 3.14159265">
+      <geom class="visual" mesh="m_bfix" material="mat_white"/>
+      <body name="B_Rot" pos="0 0 0" gravcomp="1">
+        <joint name="bases" type="hinge" axis="0 0 1" range="-1.92 1.92" damping="2.0"/>
+        <geom class="visual" mesh="m_brot" material="mat_dark"/>
+        <body name="In_1" pos="0 -0.02 0.13" gravcomp="1">
+          <joint name="shoulder" type="hinge" axis="1 0 0" range="-0.1 1.57" damping="1.5"/>
+          <geom class="visual" mesh="m_in1" pos="0 0.022 -0.127" material="mat_dark"/>
+          <body name="Join" pos="0 -0.0112 0.15" gravcomp="1">
+            <joint name="in1_join" type="hinge" axis="1 0 0" range="-1.57 0.2" damping="0.8"/>
+            <geom class="visual" mesh="m_join" pos="0 0.0332 -0.277" material="mat_slate"/>
+            <body name="In_2" pos="0 -0.0003 -0.0003" gravcomp="1">
+              <joint name="elbow" type="hinge" axis="1 0 0" range="-0.65 1.25" damping="1.5"/>
+              <geom class="visual" mesh="m_in2" pos="0 0.034 -0.276" material="mat_dark"/>
+              <body name="EE" pos="0 -0.138 -0.058" gravcomp="1">
+                <joint name="in2_ee" type="hinge" axis="1 0 0" range="-1.3 0.7" damping="0.8"/>
+                <geom class="visual" mesh="m_ee" pos="0 0.172 -0.218" material="mat_white"/>
+                <camera name="ee_cam" pos="0 0.04 -0.04" euler="0 0 0" fovy="52"/>
+                <body name="GripperMount" pos="0 -0.05 0.01" gravcomp="1">
+                  <geom class="visual" mesh="m_gmount" pos="-0.077 -0.134 -0.003" euler="0 3.14 1.57" material="mat_slate"/>
+                  <body name="GripperAxis" pos="-0.002 -0.06 0" gravcomp="1">
+                    <joint name="wrist" type="hinge" axis="0 0 1" range="-1.65 1.65" damping="0.5"/>
+                    <geom class="visual" mesh="m_gaxis" pos="-0.075 -0.075 0" euler="0 3.14 1.57" material="mat_slate"/>
+                    <site name="tcp_site" pos="0 0 -0.075" size="0.005" rgba="0.1 0.4 1 0.8"/>
+
+                    <!-- 3 Compliant Soft Gripper Fingers (0, 120, 240 deg) -->
+                    <body name="finger_A" pos="-0.024 0 -0.042" gravcomp="1">
+                      <joint name="grip_A" type="hinge" axis="0 1 0" range="-0.60 0.35" damping="0.3"/>
+                      <geom class="pad" size="0.005 0.009 0.022" pos="0 0 -0.022"/>
+                    </body>
+                    <body name="finger_B" pos="0.012 0.0208 -0.042" euler="0 0 2.0944" gravcomp="1">
+                      <joint name="grip_B" type="hinge" axis="0 1 0" range="-0.60 0.35" damping="0.3"/>
+                      <geom class="pad" size="0.005 0.009 0.022" pos="0 0 -0.022"/>
+                    </body>
+                    <body name="finger_C" pos="0.012 -0.0208 -0.042" euler="0 0 -2.0944" gravcomp="1">
+                      <joint name="grip_C" type="hinge" axis="0 1 0" range="-0.60 0.35" damping="0.3"/>
+                      <geom class="pad" size="0.005 0.009 0.022" pos="0 0 -0.022"/>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- Target Block (25mm cube default) -->
+    <body name="target_block" pos="0 0.25 0.013">
+      <freejoint name="block_free"/>
+      <geom name="block_geom" type="box" size="0.0125 0.0125 0.0125" mass="0.025" friction="1.1 0.02 0.002" material="mat_block"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- Closed-loop 4-bar parallel linkage: keeps EE level with table -->
+    <joint joint1="in1_join" joint2="shoulder" polycoef="0 -1 0 0 0" solref="0.002 1.0"/>
+    <joint joint1="in2_ee" joint2="elbow" polycoef="0 -1 0 0 0" solref="0.002 1.0"/>
+    <!-- Synchronized 3-finger soft gripper curl -->
+    <joint joint1="grip_B" joint2="grip_A" polycoef="0 1 0 0 0" solref="0.004 1.0"/>
+    <joint joint1="grip_C" joint2="grip_A" polycoef="0 1 0 0 0" solref="0.004 1.0"/>
+  </equality>
+
+  <actuator>
+    <position name="act_bases" joint="bases" kp="300" kv="35" ctrlrange="-1.92 1.92"/>
+    <position name="act_shoulder" joint="shoulder" kp="350" kv="45" ctrlrange="-0.1 1.57"/>
+    <position name="act_elbow" joint="elbow" kp="350" kv="45" ctrlrange="-0.65 1.25"/>
+    <position name="act_wrist" joint="wrist" kp="120" kv="12" ctrlrange="-1.65 1.65"/>
+    <position name="act_grip" joint="grip_A" kp="160" kv="10" ctrlrange="-0.60 0.35"/>
+  </actuator>
+</mujoco>

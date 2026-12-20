@@ -71,22 +71,44 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ color }),
     }),
+  lockTarget: (track_id: number | null) =>
+    req<{ locked_track_id: number | null }>("/api/vision/lock-target", {
+      method: "POST",
+      body: JSON.stringify({ track_id }),
+    }),
 
   moveToView: () => req<any>("/api/calibration/move-view", { method: "POST" }),
+  setViewPose: () => req<any>("/api/calibration/set-view", { method: "POST" }),
   recordCameraCenter: () =>
     req<any>("/api/calibration/record-camera-center", { method: "POST" }),
   recordGripperCenter: () =>
     req<any>("/api/calibration/record-gripper-center", { method: "POST" }),
+  touchDetect: (color: string, block_size_mm: number) =>
+    req<any>("/api/calibration/touch/detect", {
+      method: "POST",
+      body: JSON.stringify({ color, block_size_mm }),
+    }),
+  touchSave: (block_size_mm: number) =>
+    req<any>("/api/calibration/touch/save", {
+      method: "POST",
+      body: JSON.stringify({ block_size_mm }),
+    }),
+  touchTestGrasp: () =>
+    req<any>("/api/calibration/touch/test-grasp", { method: "POST" }),
   computeHomography: (pixel_points: number[][], robot_points: number[][]) =>
     req<any>("/api/calibration/homography", {
       method: "POST",
       body: JSON.stringify({ pixel_points, robot_points }),
     }),
 
-  startAutomation: (colors?: string[], continuous?: boolean) =>
+  startAutomation: (
+    colors?: string[],
+    continuous?: boolean,
+    mode: "static_sort" | "track_follow" | "track_autopick" = "static_sort"
+  ) =>
     req<any>("/api/automation/start", {
       method: "POST",
-      body: JSON.stringify({ colors, continuous }),
+      body: JSON.stringify({ colors, continuous, mode }),
     }),
   stopAutomation: () => req<any>("/api/automation/stop", { method: "POST" }),
   playTeach: (steps: any[]) =>
@@ -94,4 +116,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ steps }),
     }),
+  mlStats: () => req<any>("/api/ml/stats"),
+  mlTrain: (timesteps = 4000) =>
+    req<any>(`/api/ml/train?timesteps=${timesteps}`, { method: "POST" }),
+  mlFinetune: () => req<any>("/api/ml/finetune", { method: "POST" }),
 };

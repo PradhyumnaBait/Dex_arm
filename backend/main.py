@@ -1,4 +1,9 @@
 import asyncio
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import cv2
@@ -11,9 +16,12 @@ from pydantic import BaseModel
 from automation_engine import AutomationEngine
 from config_store import ConfigStore
 from dexarm_controller import DexArmController
-from vision_engine import VisionEngine
+from experience_logger import ExperienceLogger
+from ml_policy import ResidualPolicyRunner
+from vision_engine import VisionEngine, compute_ee_basis, pixel_to_cam_local_mm
 
-app = FastAPI(title="DexArm Studio & Vision Server", version="1.0.0")
+app = FastAPI(title="DexArm Studio & Vision Server", version="1.1.0")
+app = FastAPI(title="DexArm Studio & Vision Server", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,10 +32,18 @@ app.add_middleware(
 
 config_store = ConfigStore()
 arm = DexArmController()
-vision = VisionEngine(config_store)
+vision = VisionEngine(
+    config_store,
+    pose_provider=lambda: (arm.position["x"], arm.position["y"], arm.position["z"]),
+)
 automation = AutomationEngine(arm, vision, config_store)
+exp_logger = ExperienceLogger()
+ml_policy = ResidualPolicyRunner()
+automation = AutomationEngine(arm, vision, config_store, logger=exp_logger, policy=ml_policy)
 
 _cal_camera_center: Optional[Dict[str, float]] = None
+_touch_cal_state: Optional[Dict[str, Any]] = None
+_ml_training_active = False
 
 
 class ConnectReq(BaseModel):
@@ -80,6 +96,20 @@ class ActiveColorReq(BaseModel):
 class AutoStartReq(BaseModel):
     colors: Optional[List[str]] = None
     continuous: Optional[bool] = None
+    mode: str = "static_sort"
+
+
+class LockTargetReq(BaseModel):
+    track_id: Optional[int] = None
+
+
+class TouchDetectReq(BaseModel):
+    color: Optional[str] = None
+    block_size_mm: float = 25.0
+
+
+class TouchSaveReq(BaseModel):
+    block_size_mm: Optional[float] = None
 
 
 class TeachReq(BaseModel):
@@ -239,6 +269,12 @@ def set_active_color(req: ActiveColorReq) -> Dict[str, Any]:
     return {"active_color": vision.active_color}
 
 
+@app.post("/api/vision/lock-target")
+def lock_target(req: LockTargetReq) -> Dict[str, Any]:
+    tid = vision.lock_target(req.track_id)
+    return {"locked_track_id": tid}
+
+
 @app.post("/api/calibration/move-view")
 def move_to_view() -> Dict[str, Any]:
     try:
@@ -247,6 +283,19 @@ def move_to_view() -> Dict[str, Any]:
         return {"position": pos}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/calibration/set-view")
+def set_view_pose() -> Dict[str, Any]:
+    if not arm.connected:
+        raise HTTPException(status_code=400, detail="Connect DexArm first")
+    pose = [
+        round(float(arm.position["x"]), 1),
+        round(float(arm.position["y"]), 1),
+        round(float(arm.position["z"]), 1),
+    ]
+    updated = config_store.update({"calibration": {"view_pos": pose}})
+    return {"view_pos": pose, "config": updated}
 
 
 @app.post("/api/calibration/record-camera-center")
@@ -297,10 +346,183 @@ def compute_homography(req: HomographyReq) -> Dict[str, Any]:
     return {"homography": H.tolist(), "config": updated}
 
 
+@app.post("/api/calibration/touch/detect")
+def touch_cal_detect(req: TouchDetectReq) -> Dict[str, Any]:
+    global _touch_cal_state
+    if not arm.connected:
+        raise HTTPException(status_code=400, detail="Connect DexArm first")
+    if not vision.opened:
+        raise HTTPException(status_code=400, detail="Open Camera first")
+
+    cfg = config_store.get()
+    vx, vy, vz = cfg["calibration"]["view_pos"]
+    arm.move_to(vx, vy, vz, feedrate=2800, mode="G0", wait_finish=True)
+    dets = vision.wait_for_fresh_frame(time.time(), min_frames=4, timeout=1.5)
+
+    target_color = (req.color or vision.active_color or "blue").lower()
+    items = dets.get(target_color, [])
+    if not items:
+        raise HTTPException(status_code=400, detail=f"No {target_color} block detected in view")
+
+    blk = items[0]
+    if blk.get("track_id") is not None:
+        vision.lock_target(int(blk["track_id"]))
+
+    w_px = max(10.0, float(blk.get("width_px", 50.0)))
+    block_mm = max(5.0, float(req.block_size_mm))
+    px_per_mm = round(w_px / block_mm, 3)
+
+    # Auto-measure camera mounting rotation via a safe 15mm radial nudge on physical hardware
+    cam_mount_deg = float(cfg["calibration"].get("kinematic", {}).get("cam_mount_deg", 0.0))
+    radial_obs, _ = compute_ee_basis(vx, vy)
+    if not arm.simulated and not vision.virtual_mode:
+        try:
+            nx = round(vx + radial_obs[0] * 15.0, 1)
+            ny = round(vy + radial_obs[1] * 15.0, 1)
+            arm.move_to(nx, ny, vz, feedrate=2200, mode="G0", wait_finish=True)
+            dets2 = vision.wait_for_fresh_frame(time.time(), min_frames=4, timeout=1.2)
+            items2 = dets2.get(target_color, [])
+            if items2:
+                b2 = items2[0]
+                rx_img = -(float(b2["cx"]) - float(blk["cx"]))
+                ry_img = float(b2["cy"]) - float(blk["cy"])
+                if (rx_img ** 2 + ry_img ** 2) ** 0.5 >= 10.0:
+                    cam_mount_deg = round(float(np.degrees(np.arctan2(rx_img, ry_img))), 1)
+        finally:
+            arm.move_to(vx, vy, vz, feedrate=2500, mode="G0", wait_finish=True)
+            vision.wait_for_fresh_frame(time.time(), min_frames=3, timeout=1.0)
+
+    cfg = config_store.update({
+        "calibration": {
+            "kinematic": {
+                "px_per_mm_ref": px_per_mm,
+                "z_ref": vz,
+                "cam_mount_deg": cam_mount_deg,
+            }
+        }
+    })
+
+    snap = vision.get_snapshot()
+    fw, fh = snap.get("frame_size", [800, 600])
+    lat_cam, rad_cam = pixel_to_cam_local_mm(
+        float(blk["cx"]), float(blk["cy"]), fw, fh, cfg["calibration"], vz
+    )
+
+    # Close gripper slightly so tips form a sharp center pointer for jogging
+    arm.set_module_type("rotary soft gripper")
+    arm.soft_gripper("pick")
+
+    _touch_cal_state = {
+        "color": target_color,
+        "block_size_mm": block_mm,
+        "px_per_mm": px_per_mm,
+        "cam_mount_deg": cam_mount_deg,
+        "obs_pose": [arm.position["x"], arm.position["y"], arm.position["z"]],
+        "dx_cam": lat_cam,
+        "dy_cam": rad_cam,
+        "block": blk,
+    }
+    return {
+        "px_per_mm": px_per_mm,
+        "cam_mount_deg": cam_mount_deg,
+        "block": blk,
+        "obs_pose": _touch_cal_state["obs_pose"],
+        "config": cfg,
+    }
+
+
+@app.post("/api/calibration/touch/save")
+def touch_cal_save(req: TouchSaveReq) -> Dict[str, Any]:
+    global _touch_cal_state
+    if not arm.connected:
+        raise HTTPException(status_code=400, detail="Connect DexArm first")
+    if _touch_cal_state is None:
+        raise HTTPException(status_code=400, detail="Run Step 1 (Detect Calibration Block) first")
+
+    x_touch = float(arm.position["x"])
+    y_touch = float(arm.position["y"])
+    z_touch = float(arm.position["z"])
+    x_obs, y_obs, z_obs = _touch_cal_state["obs_pose"]
+
+    radial_obs, lateral_obs = compute_ee_basis(x_obs, y_obs)
+    wx = x_touch - x_obs
+    wy = y_touch - y_obs
+    d_radial = round((wx * radial_obs[0] + wy * radial_obs[1]) - _touch_cal_state["dy_cam"], 2)
+    d_lateral = round((wx * lateral_obs[0] + wy * lateral_obs[1]) - _touch_cal_state["dx_cam"], 2)
+
+    block_mm = float(req.block_size_mm or _touch_cal_state["block_size_mm"])
+    z_pick = round(max(-60.0, z_touch - block_mm / 2.0), 1)
+    z_drop = round(z_pick + 3.0, 1)
+    z_safe = round(min(160.0, z_touch + 35.0), 1)
+
+    _touch_cal_state["touch_pose"] = [x_touch, y_touch, z_touch]
+
+    updated = config_store.update({
+        "calibration": {
+            "mode": "kinematic",
+            "pick_z": z_pick,
+            "drop_z": z_drop,
+            "safe_z": z_safe,
+            "kinematic": {
+                "block_size_mm": block_mm,
+                "px_per_mm_ref": _touch_cal_state["px_per_mm"],
+                "z_ref": z_obs,
+                "d_radial": d_radial,
+                "d_lateral": d_lateral,
+            },
+        }
+    })
+    arm.soft_gripper("neutral")
+    return {
+        "d_radial": d_radial,
+        "d_lateral": d_lateral,
+        "px_per_mm": _touch_cal_state["px_per_mm"],
+        "pick_z": z_pick,
+        "safe_z": z_safe,
+        "config": updated,
+    }
+
+
+@app.post("/api/calibration/touch/test-grasp")
+def touch_cal_test_grasp() -> Dict[str, Any]:
+    if not arm.connected:
+        raise HTTPException(status_code=400, detail="Connect DexArm first")
+    cfg = config_store.get()
+    cal = cfg["calibration"]
+    vx, vy, vz = cal["view_pos"]
+    pick_z = float(cal["pick_z"])
+    safe_z = float(cal["safe_z"])
+
+    if _touch_cal_state and "touch_pose" in _touch_cal_state:
+        tx, ty, _ = _touch_cal_state["touch_pose"]
+    else:
+        dets = vision.get_detections()
+        items = dets.get(vision.active_color, [])
+        if not items:
+            raise HTTPException(status_code=400, detail="No detected block for test grasp")
+        tx, ty = float(items[0]["arm_x"]), float(items[0]["arm_y"])
+
+    arm.move_to(tx, ty, safe_z, feedrate=2800, mode="G0", wait_finish=True)
+    arm.soft_gripper("release")
+    time.sleep(0.45)
+    arm.move_to(tx, ty, pick_z, feedrate=1500, mode="G1", wait_finish=True)
+    arm.soft_gripper("pick")
+    time.sleep(0.55)
+    arm.move_to(tx, ty, safe_z, feedrate=2000, mode="G0", wait_finish=True)
+    time.sleep(0.3)
+    arm.move_to(tx, ty, pick_z + 2.0, feedrate=1500, mode="G1", wait_finish=True)
+    arm.soft_gripper("release")
+    time.sleep(0.45)
+    arm.move_to(tx, ty, safe_z, feedrate=2000, mode="G0", wait_finish=True)
+    arm.soft_gripper("neutral")
+    arm.move_to(vx, vy, vz, feedrate=2800, mode="G0", wait_finish=True)
+    return {"ok": True, "tested_xy": [tx, ty], "pick_z": pick_z}
+
+
 @app.post("/api/automation/start")
 def auto_start(req: AutoStartReq) -> Dict[str, Any]:
     try:
-        return automation.start(colors=req.colors, continuous=req.continuous)
+        return automation.start(colors=req.colors, continuous=req.continuous, mode=req.mode)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -319,6 +541,63 @@ def teach_play(req: TeachReq) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _ml_snapshot() -> Dict[str, Any]:
+    return {
+        **ml_policy.status(),
+        **exp_logger.stats(),
+        "training": _ml_training_active,
+    }
+
+
+@app.get("/api/ml/stats")
+def ml_stats() -> Dict[str, Any]:
+    return _ml_snapshot()
+
+
+@app.post("/api/ml/train")
+def ml_train(timesteps: int = 4000) -> Dict[str, Any]:
+    global _ml_training_active
+    if _ml_training_active:
+        return {"started": False, "training": True}
+    script = Path(__file__).resolve().parent.parent / "sim" / "train_residual_ppo.py"
+    if not script.exists():
+        raise HTTPException(status_code=404, detail="Training script not found")
+
+    def _run():
+        global _ml_training_active
+        _ml_training_active = True
+        try:
+            subprocess.run([sys.executable, str(script), "--timesteps", str(timesteps)], check=False)
+            ml_policy.reload()
+        finally:
+            _ml_training_active = False
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"started": True, "training": True}
+
+
+@app.post("/api/ml/finetune")
+def ml_finetune() -> Dict[str, Any]:
+    global _ml_training_active
+    if _ml_training_active:
+        return {"started": False, "training": True}
+    script = Path(__file__).resolve().parent.parent / "sim" / "finetune_from_real.py"
+    if not script.exists():
+        raise HTTPException(status_code=404, detail="Fine-tune script not found")
+
+    def _run():
+        global _ml_training_active
+        _ml_training_active = True
+        try:
+            subprocess.run([sys.executable, str(script)], check=False)
+            ml_policy.reload()
+        finally:
+            _ml_training_active = False
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"started": True, "training": True}
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
@@ -328,6 +607,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 "arm": arm.status(),
                 "vision": vision.get_snapshot(),
                 "automation": automation.status(),
+                "ml": _ml_snapshot(),
                 "logs": arm.get_logs(60),
             }
             await ws.send_json(payload)
